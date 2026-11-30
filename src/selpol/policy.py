@@ -19,7 +19,6 @@ _CLASS = re.compile(r"[a-z][a-z0-9_]{0,31}\Z")
 _PERM = re.compile(r"[a-z][a-z0-9_]{0,31}\Z")
 _STMT = re.compile(r"([a-z_]+)\s+(.+?)\s*;\s*\Z")
 _RULE_BODY = re.compile(r"(\S+)\s+(\S+):(\S+)\s+\{?([^{}]*?)\}?\s*\Z")
-_NEVER_BODY = re.compile(r"(\S+)\s+(\S+):(\S+)\s+([^{}]+?)\s*\Z")
 _ATTR_BODY = re.compile(r"(\S+)\s+(\S+)\s*\Z")
 _TRANS_BODY = re.compile(r"(\S+)\s+(\S+):(\S+)\s+(\S+)\s*\Z")
 
@@ -37,16 +36,16 @@ def _klass(value):
 
 
 def _perms(text):
-    collected = []
+    collected = set()
     for item in re.split(r"[\s,]+", text.strip()):
         if not item:
             continue
         if not _PERM.match(item):
             raise ValueError("bad permission: %r" % (item,))
-        collected.append(item)
+        collected.add(item)
     if not collected:
         raise ValueError("a rule needs at least one permission")
-    return collected
+    return sorted(collected)
 
 
 def parse_statement(text):
@@ -60,11 +59,17 @@ def parse_statement(text):
     if not match:
         raise ValueError("unrecognised policy statement: %r" % line)
     kind, body = match.group(1), match.group(2)
+    if kind not in KINDS:
+        raise ValueError("unrecognised policy statement: %r" % line)
     if kind == "typeattribute":
         attr = _ATTR_BODY.match(body)
         if not attr:
             raise ValueError("malformed typeattribute")
-        return {"kind": kind, "source": _name(attr.group(1), "type"), "target": _name(attr.group(2), "attribute")}
+        return {
+            "kind": kind,
+            "source": _name(attr.group(1), "type"),
+            "target": _name(attr.group(2), "attribute"),
+        }
     if kind == "type_transition":
         trans = _TRANS_BODY.match(body)
         if not trans:
@@ -76,22 +81,11 @@ def parse_statement(text):
             "tclass": _klass(trans.group(3)),
             "entry": _name(trans.group(2), "entry"),
         }
-    if kind == "allow":
-        rule = _RULE_BODY.match(body)
-        if not rule:
-            raise ValueError("malformed allow rule")
-        return {
-            "kind": kind,
-            "source": _name(rule.group(1), "source"),
-            "target": _name(rule.group(2), "target"),
-            "tclass": _klass(rule.group(3)),
-            "perms": _perms(rule.group(4)),
-        }
-    rule = _NEVER_BODY.match(body)
+    rule = _RULE_BODY.match(body)
     if not rule:
-        raise ValueError("malformed neverallow rule")
+        raise ValueError("malformed %s rule" % kind)
     return {
-        "kind": "neverallow",
+        "kind": kind,
         "source": _name(rule.group(1), "source"),
         "target": _name(rule.group(2), "target"),
         "tclass": _klass(rule.group(3)),
@@ -127,61 +121,90 @@ def _graph(model):
 
 
 def expand_types(model):
-    """Return every name's transitive attribute set."""
+    """Return every name's transitive attribute set.
+
+    Attributes may point at other attributes, so the closure is followed to
+    the end.  A cycle in the attribute graph is an error.  The traversal is
+    iterative so long chains cannot exhaust the interpreter stack.
+    """
     graph = _graph(model)
     expanded = {}
+    for root in sorted(graph):
+        if root in expanded:
+            continue
+        stack = [(root, iter(sorted(graph.get(root, ()))))]
+        on_path = {root}
+        while stack:
+            name, children = stack[-1]
+            advanced = False
+            for child in children:
+                if child in on_path:
+                    raise ValueError("attribute cycle through %s" % child)
+                if child in expanded:
+                    continue
+                stack.append((child, iter(sorted(graph.get(child, ())))))
+                on_path.add(child)
+                advanced = True
+                break
+            if advanced:
+                continue
+            collected = set()
+            for child in sorted(graph.get(name, ())):
+                collected.add(child)
+                collected |= expanded[child]
+            expanded[name] = frozenset(collected)
+            on_path.discard(name)
+            stack.pop()
+    return expanded
 
-    def walk(name, path):
-        if name in path:
-            raise ValueError("attribute cycle through %s" % name)
-        if name in expanded:
-            return expanded[name]
-        collected = set()
-        for attribute in sorted(graph.get(name, ())):
-            collected.add(attribute)
-            collected |= graph.get(attribute, set())
-        expanded[name] = frozenset(collected)
-        return expanded[name]
 
-    return {name: walk(name, ()) for name in sorted(graph)}
-
-
-def _members(model, attribute):
-    expanded = expand_types(model)
-    return {name for name, attributes in expanded.items() if attribute in attributes}
-
-
-def _domain(model, name):
-    return _members(model, name)
+def _domain(members, name):
+    """Concrete subjects behind a rule side: the name itself plus its members."""
+    return members(name) | {name}
 
 
 def check_neverallow(model):
-    """Return the neverallow rules that are fully covered by an allow rule."""
+    """Return the neverallow rules that are fully covered by an allow rule.
+
+    A neverallow is violated when some allow rule admits its whole permission
+    set (a superset, not necessarily an equal set) between concrete source and
+    target types.  Both sides are expanded through the attribute closure, and
+    a side that names an attribute also counts that name itself.
+    """
+    expanded = expand_types(model)
+
+    def members(attribute):
+        return {name for name, attributes in expanded.items() if attribute in attributes}
+
+    def domain(name):
+        return _domain(members, name)
+
     allows = [rule for rule in model["rules"] if rule["kind"] == "allow"]
-    violations = []
+    allow_sides = [
+        (rule, domain(rule["source"]), domain(rule["target"])) for rule in allows
+    ]
+    violations = set()
     for rule in model["rules"]:
         if rule["kind"] != "neverallow":
             continue
-        wanted = set(rule["perms"])
-        for source in sorted(_domain(model, rule["source"])):
-            for target in [rule["target"]]:
-                for allow in allows:
+        wanted = frozenset(rule["perms"])
+        for source in sorted(domain(rule["source"])):
+            for target in sorted(domain(rule["target"])):
+                for allow, allow_sources, allow_targets in allow_sides:
                     if allow["tclass"] != rule["tclass"]:
                         continue
-                    if source not in _domain(model, allow["source"]):
+                    if source not in allow_sources:
                         continue
-                    if target not in _domain(model, allow["target"]):
+                    if target not in allow_targets:
                         continue
-                    if wanted == set(allow["perms"]):
-                        violations.append(
-                            {
-                                "source": source,
-                                "target": target,
-                                "tclass": rule["tclass"],
-                                "perms": sorted(wanted),
-                            }
+                    if wanted <= set(allow["perms"]):
+                        violations.add(
+                            (source, target, rule["tclass"], tuple(sorted(wanted)))
                         )
-    return sorted(violations, key=lambda item: (item["source"], item["target"], item["tclass"]))
+    return [
+        {"source": source, "target": target, "tclass": tclass, "perms": list(perms)}
+        for source, target, tclass, perms in sorted(violations)
+    ]
 
 
 def next_domain(model, source, tclass, limit=MAX_CHAIN):
@@ -206,7 +229,7 @@ def next_domain(model, source, tclass, limit=MAX_CHAIN):
         current = matches[0]["target"]
         steps += 1
         if current in seen:
-            return current
+            raise ValueError("type transition cycle through %s" % current)
         if steps > limit:
             raise ValueError("type transition chain is too long")
         seen.add(current)
@@ -227,7 +250,10 @@ def compile_policy(model):
         if "entry" in rule:
             item["entry"] = rule["entry"]
         rules.append(item)
-    rules = sorted(rules, key=lambda item: item["kind"])
+    rules = sorted(
+        rules,
+        key=lambda item: (item["kind"], item["source"], item["target"], item["tclass"]),
+    )
     return {
         "attributes": [list(pair) for pair in sorted(model["attributes"])],
         "rules": rules,
@@ -256,15 +282,15 @@ def advance_policy(session, stage, payload=None):
     current = session["stage"]
     current_index = STAGES.index(current)
     target_index = STAGES.index(stage)
-    if target_index <= current_index:
-        raise ValueError("policy stages only move forward")
-    if target_index < current_index + 1:
+    if target_index != current_index + 1:
         raise ValueError("policy stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "expanded":
         if payload is not None:
             raise ValueError("expansion takes no payload")
-        state["expanded"] = {name: sorted(values) for name, values in expand_types(state["model"]).items()}
+        state["expanded"] = {
+            name: sorted(values) for name, values in expand_types(state["model"]).items()
+        }
     elif stage == "checked":
         if payload is not None:
             raise ValueError("checking takes no payload")
@@ -274,7 +300,9 @@ def advance_policy(session, stage, payload=None):
             raise ValueError("compilation takes no payload")
         state["compiled"] = compile_policy(state["model"])
     else:
-        if state["violations"] and len(state["violations"]) > 1000:
+        if state["violations"] is None:
+            raise ValueError("policy must be checked before installation")
+        if state["violations"]:
             raise ValueError("policy still violates a neverallow rule")
         if not isinstance(payload, int) or isinstance(payload, bool) or payload < 0:
             raise ValueError("install time must be a non-negative integer")
